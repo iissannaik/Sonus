@@ -1,0 +1,1153 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:sonus/theme/app_tokens.dart';
+import 'package:sonus/theme/sonus_theme.dart';
+import 'package:sonus/theme/cover_palette.dart';
+import 'package:sonus/widgets/collection_scaffold.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:sonus/services/cover_cache_manager.dart';
+import 'package:sonus/l10n/l10n.dart';
+import 'package:sonus/models/track.dart';
+import 'package:sonus/providers/download_queue_provider.dart';
+import 'package:sonus/utils/album_track_metadata.dart';
+import 'package:sonus/providers/collection_track_files_provider.dart';
+import 'package:sonus/providers/extension_provider.dart';
+import 'package:sonus/providers/library_collections_provider.dart';
+import 'package:sonus/providers/music_player_provider.dart';
+import 'package:sonus/providers/playback_provider.dart';
+import 'package:sonus/providers/recent_access_provider.dart';
+import 'package:sonus/services/platform_bridge.dart';
+import 'package:sonus/services/playable_media.dart';
+import 'package:sonus/widgets/song_share_sheet.dart';
+import 'package:sonus/utils/image_cache_utils.dart';
+import 'package:sonus/utils/string_utils.dart';
+import 'package:sonus/utils/cover_art_utils.dart';
+import 'package:sonus/controllers/clickable_metadata.dart';
+import 'package:sonus/controllers/collapsing_header_scroll_mixin.dart';
+import 'package:sonus/controllers/selection_mode_mixin.dart';
+import 'package:sonus/controllers/catalog_track_selection.dart';
+import 'package:sonus/controllers/track_history_snapshot.dart';
+import 'package:sonus/widgets/error_card.dart';
+import 'package:sonus/widgets/album_detail_header.dart';
+import 'package:sonus/widgets/desktop/context_menu.dart';
+import 'package:sonus/widgets/header_toolbar_actions.dart';
+import 'package:sonus/widgets/collection_header_actions.dart';
+import 'package:sonus/widgets/album_description.dart';
+import 'package:sonus/utils/editorial_notes.dart';
+import 'package:sonus/utils/adaptive_layout.dart';
+import 'package:sonus/utils/provider_resource_ids.dart';
+import 'package:sonus/utils/ttl_cache.dart';
+import 'package:sonus/widgets/animation_utils.dart';
+import 'package:sonus/widgets/loaded_sliver_fade_in.dart';
+import 'package:sonus/widgets/playlist_picker_sheet.dart';
+import 'package:sonus/widgets/cross_extension_share_sheet.dart';
+import 'package:sonus/widgets/link/link_actions.dart';
+import 'package:sonus/widgets/track_card.dart';
+import 'package:sonus/widgets/track_list_tile.dart';
+import 'package:sonus/utils/desktop_platform.dart';
+import 'package:sonus/widgets/desktop/detail_header.dart';
+import 'package:sonus/widgets/desktop/desktop_selection.dart';
+import 'package:sonus/widgets/desktop/track_list_table.dart';
+import 'package:sonus/widgets/audio_quality_badges.dart';
+import 'package:sonus/widgets/cached_cover_image.dart';
+import 'package:sonus/widgets/motion_header_banner.dart';
+import 'package:sonus/widgets/track_detail_actions.dart';
+import 'package:sonus/widgets/selection_action_button.dart';
+import 'package:sonus/widgets/collection_suggestions_section.dart';
+import 'package:sonus/widgets/album_related_shelves.dart';
+import 'package:sonus/widgets/downloadable_cover.dart';
+import 'package:sonus/widgets/disc_separator_chip.dart';
+import 'package:sonus/widgets/mornye_artist_header.dart';
+
+class _AlbumCache {
+  static final _cache = TtlCache<({List<Track> tracks, String? description})>(
+    const Duration(minutes: 10),
+    maxEntries: 40,
+  );
+
+  static ({List<Track> tracks, String? description})? get(String key) =>
+      _cache.get(key);
+
+  static void set(String key, List<Track> tracks, String? description) =>
+      _cache.set(key, (tracks: tracks, description: description));
+}
+
+class AlbumScreen extends ConsumerStatefulWidget {
+  final String albumId;
+  final String albumName;
+  final String? coverUrl;
+  final String? headerVideoUrl;
+  final String? headerImageUrl;
+  final List<String>? audioTraits;
+  final List<Track>? tracks;
+  final String? extensionId;
+  final String? artistId;
+  final String? artistName;
+  final String? description;
+
+  const AlbumScreen({
+    super.key,
+    required this.albumId,
+    required this.albumName,
+    this.coverUrl,
+    this.headerVideoUrl,
+    this.headerImageUrl,
+    this.audioTraits,
+    this.tracks,
+    this.extensionId,
+    this.artistId,
+    this.artistName,
+    this.description,
+  });
+
+  @override
+  ConsumerState<AlbumScreen> createState() => _AlbumScreenState();
+}
+
+class _AlbumScreenState extends ConsumerState<AlbumScreen>
+    with
+        SelectionModeMixin<AlbumScreen>,
+        CollapsingHeaderScrollMixin<AlbumScreen> {
+  final _historySnapshot = TrackHistorySnapshot();
+  List<Track>? _tracks;
+  bool _isLoading = false;
+  String? _error;
+  String? _artistId;
+  String? _albumType;
+  int? _albumTotalTracks;
+  String? _headerVideoUrl;
+  String? _headerImageUrl;
+  List<String> _audioTraits = const [];
+  String? _description;
+  List<Track>? _commonQualitySource;
+  Track? _commonQualityCache;
+
+  /// Whether the header shows the centered cover of a Sonus phone.
+  bool _centeredCover = false;
+
+  @override
+  double get titleRevealOffset => _centeredCover
+      ? sonusCenteredTitleOffset(context)
+      : super.titleRevealOffset;
+
+  late final _selection = CatalogTrackSelection(_trackSelectionId);
+  ValueChanged<int>? _activateDesktopRow;
+
+  String get _cacheKey =>
+      '${_effectiveMetadataProviderIdFromAlbumId()}:${widget.albumId}';
+
+  String _effectiveMetadataProviderIdFromAlbumId() {
+    if (widget.extensionId != null && widget.extensionId!.isNotEmpty) {
+      return widget.extensionId!;
+    }
+    return resolveEffectiveMetadataProvider(
+      legacyProviderIdFromResourceId(widget.albumId) ?? 'spotify',
+      ref.read(extensionProvider),
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final providerId = _effectiveMetadataProviderIdFromAlbumId();
+      ref
+          .read(recentAccessProvider.notifier)
+          .recordAlbumAccess(
+            id: widget.albumId,
+            name: widget.albumName,
+            artistName:
+                widget.artistName ??
+                widget.tracks?.firstOrNull?.albumArtist ??
+                widget.tracks?.firstOrNull?.artistName,
+            imageUrl: widget.coverUrl,
+            providerId: providerId,
+          );
+    });
+
+    final cached = _AlbumCache.get(_cacheKey);
+    _description = widget.description ?? cached?.description;
+    if (widget.tracks != null && widget.tracks!.isNotEmpty) {
+      _tracks = widget.tracks;
+    } else {
+      _tracks = cached?.tracks;
+    }
+    _artistId = widget.artistId;
+    _albumType = _tracks?.firstOrNull?.albumType;
+    _albumTotalTracks = _tracks?.firstOrNull?.totalTracks;
+    _headerVideoUrl = widget.headerVideoUrl;
+    _headerImageUrl = widget.headerImageUrl;
+    _audioTraits = widget.audioTraits ?? const [];
+
+    if (_tracks == null || _tracks!.isEmpty) {
+      _fetchTracks();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    DetailPage.mark(
+      context,
+      DetailPage.album(widget.albumId, providerId: widget.extensionId),
+    );
+  }
+
+  Future<void> _fetchTracks() async {
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+    try {
+      final directProviderId = _directMetadataProviderId();
+      if (directProviderId != null) {
+        final metadata = await PlatformBridge.getProviderMetadata(
+          directProviderId,
+          'album',
+          _metadataResourceId(directProviderId),
+        );
+        _applyAlbumMetadata(
+          (metadata['track_list'] ?? metadata['tracks']) as List<dynamic>,
+          metadata['album_info'] as Map<String, dynamic>? ?? metadata,
+        );
+        return;
+      } else {
+        final url = 'https://open.spotify.com/album/${widget.albumId}';
+        final result = await PlatformBridge.handleURLWithExtension(url);
+        if (result == null || result['tracks'] == null) {
+          throw StateError('Failed to load album metadata from extension');
+        }
+
+        _applyAlbumMetadata(
+          result['tracks'] as List<dynamic>,
+          result['album'] as Map<String, dynamic>?,
+          fallbackSource: result,
+        );
+        return;
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = context.friendlyError(e);
+          _isLoading = false;
+        });
+      }
+    }
+  }
+
+  /// Parses tracks + header metadata from either the direct-provider payload
+  /// (`albumInfo` only) or the extension payload (`albumInfo` falling back to
+  /// top-level [fallbackSource] keys), then updates state and the TTL cache.
+  void _applyAlbumMetadata(
+    List<dynamic> trackList,
+    Map<String, dynamic>? albumInfo, {
+    Map<String, dynamic>? fallbackSource,
+  }) {
+    final artistId = (albumInfo?['artist_id'] ?? albumInfo?['artistId'])
+        ?.toString();
+    final albumType = normalizeOptionalString(
+      albumInfo?['album_type']?.toString(),
+    );
+    final totalTracks = albumInfo?['total_tracks'] as int?;
+    final headerVideo =
+        (albumInfo?['header_video'] ?? fallbackSource?['header_video'])
+            ?.toString();
+    final headerImage =
+        (albumInfo?['header_image'] ?? fallbackSource?['header_image'])
+            ?.toString();
+    final audioTraits =
+        ((albumInfo?['audio_traits'] ?? fallbackSource?['audio_traits'])
+                as List?)
+            ?.map((e) => e.toString())
+            .toList();
+    final tracks = trackList
+        .map(
+          (t) => _parseTrack(
+            albumTrackMetadata(
+              t as Map<String, dynamic>,
+              albumName:
+                  normalizeOptionalString(albumInfo?['name']?.toString()) ??
+                  widget.albumName,
+              albumId: widget.albumId,
+              coverUrl:
+                  normalizeCoverReference(
+                    (albumInfo?['cover_url'] ?? albumInfo?['images'])
+                        ?.toString(),
+                  ) ??
+                  widget.coverUrl,
+              totalTracks: totalTracks,
+            ),
+            albumTypeFallback: albumType,
+            totalTracksFallback: totalTracks,
+          ).copyWith(headerVideoUrl: normalizeRemoteHttpUrl(headerVideo)),
+        )
+        .toList();
+
+    final description =
+        albumDescriptionFromMetadata(albumInfo) ??
+        albumDescriptionFromMetadata(fallbackSource);
+    _AlbumCache.set(_cacheKey, tracks, description);
+
+    if (mounted) {
+      setState(() {
+        _tracks = tracks;
+        _description = description;
+        _artistId = artistId;
+        _albumType = albumType;
+        _albumTotalTracks = totalTracks;
+        _headerVideoUrl = (headerVideo != null && headerVideo.isNotEmpty)
+            ? headerVideo
+            : _headerVideoUrl;
+        _headerImageUrl = (headerImage != null && headerImage.isNotEmpty)
+            ? headerImage
+            : _headerImageUrl;
+        _audioTraits = (audioTraits != null && audioTraits.isNotEmpty)
+            ? audioTraits
+            : _audioTraits;
+        _error = null;
+        _isLoading = false;
+      });
+    }
+  }
+
+  String? _directMetadataProviderId() {
+    final providerId = _effectiveMetadataProviderIdFromAlbumId();
+    return providerId.isEmpty ? null : providerId;
+  }
+
+  String _metadataResourceId(String providerId) {
+    return stripPrefixedResourceId(widget.albumId);
+  }
+
+  static final _qualitySeparators = RegExp(r'[\s_-]+');
+  static final _releaseYearPattern = RegExp(r'(\d{4})');
+
+  static (String, bool?) _qualitySignature(Track track) => (
+    (track.audioQuality ?? '').trim().toLowerCase().replaceAll(
+      _qualitySeparators,
+      '',
+    ),
+    (track.audioModes?.trim().isEmpty ?? true) ? null : track.isDolbyAtmos,
+  );
+
+  Track? _commonQualityTrack(List<Track> tracks) {
+    if (identical(_commonQualitySource, tracks)) {
+      return _commonQualityCache;
+    }
+    final counts = <(String, bool?), int>{};
+    for (final track in tracks) {
+      final signature = _qualitySignature(track);
+      if (signature.$1.isEmpty && signature.$2 != true) continue;
+      counts.update(signature, (count) => count + 1, ifAbsent: () => 1);
+    }
+    // A strict majority avoids choosing an arbitrary baseline for mixed albums.
+    // Unknown metadata counts towards the total, but never implies a quality.
+    Track? result;
+    for (final track in tracks) {
+      if ((counts[_qualitySignature(track)] ?? 0) > tracks.length / 2) {
+        result = track;
+        break;
+      }
+    }
+    _commonQualitySource = tracks;
+    _commonQualityCache = result;
+    return result;
+  }
+
+  List<Widget> _audioTraitInline({Track? commonQualityTrack}) {
+    final traits = _audioTraits
+        .map((t) => t.toLowerCase().trim())
+        .where((t) => t.isNotEmpty)
+        .toSet();
+    bool has(List<String> keys) => keys.any(traits.contains);
+
+    final items = <Widget>[];
+    if ((commonQualityTrack == null
+            ? null
+            : _qualitySignature(commonQualityTrack).$2) ??
+        has(['atmos', 'dolby_atmos', 'dolby-atmos'])) {
+      items.add(
+        Builder(
+          builder: (context) => DolbyAtmosLogo(
+            color: HeaderPalette.of(context).onSurface,
+            size: const Size(18, 12),
+          ),
+        ),
+      );
+    } else if (has(['spatial'])) {
+      items.add(HeaderMetaItem('Spatial Audio', icon: Icons.surround_sound));
+    }
+
+    if (has(['hi-res-lossless', 'hi_res_lossless', 'hires-lossless'])) {
+      items.add(HeaderMetaItem('Hi-Res Lossless', icon: Icons.graphic_eq));
+    } else if (has(['lossless'])) {
+      items.add(HeaderMetaItem('Lossless', icon: Icons.graphic_eq));
+    }
+
+    final quality = commonQualityTrack?.audioQuality?.trim();
+    if (quality != null &&
+        quality.isNotEmpty &&
+        !items.whereType<HeaderMetaItem>().any(
+          (item) => item.label.toLowerCase() == quality.toLowerCase(),
+        )) {
+      items.add(HeaderMetaItem(quality));
+    }
+
+    return items;
+  }
+
+  Widget _buildHeaderMeta(
+    BuildContext context,
+    String? releaseDate,
+    Track? commonQualityTrack,
+  ) {
+    final items = <Widget>[];
+
+    final genre = _tracks?.firstOrNull?.genre?.trim();
+    if (context.isSonus && genre != null && genre.isNotEmpty) {
+      items.add(HeaderMetaItem(genre));
+    }
+    final year = _releaseYear(releaseDate);
+    if (year != null) items.add(HeaderMetaItem(year));
+    items.addAll(_audioTraitInline(commonQualityTrack: commonQualityTrack));
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 20),
+      child: HeaderMetaRow(items: items),
+    );
+  }
+
+  String? _releaseYear(String? date) {
+    if (date == null || date.isEmpty) return null;
+    final match = _releaseYearPattern.firstMatch(date);
+    return match?.group(1);
+  }
+
+  Track _parseTrack(
+    Map<String, dynamic> data, {
+    String? albumTypeFallback,
+    int? totalTracksFallback,
+  }) {
+    return albumTrackFromMetadata(
+      data,
+      albumId: widget.albumId,
+      artistId: _artistId,
+      albumType: albumTypeFallback ?? _albumType,
+      totalTracks: totalTracksFallback ?? _albumTotalTracks,
+    );
+  }
+
+  String? _recommendedDownloadService() {
+    return _directMetadataProviderId();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (context.isSonus) {
+      return SonusArtistSurface(
+        imageSource:
+            widget.coverUrl ?? _headerImageUrl ?? widget.headerImageUrl,
+        neutralActions: true,
+        child: Builder(builder: _buildPage),
+      );
+    }
+    return _buildPage(context);
+  }
+
+  Widget _buildPage(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final tracks = _tracks ?? const <Track>[];
+    final commonQualityTrack = context.isSonus
+        ? null
+        : _commonQualityTrack(tracks);
+    final pageBackgroundColor = colorScheme.surface;
+    final bottomPadding = isSelectionMode
+        ? MediaQuery.paddingOf(context).bottom
+        : 0.0;
+
+    _selection.update(tracks);
+    final ids = _selection.ids;
+    slideSelectIds = ids;
+    pruneSelection(_selection.validIds);
+    _activateDesktopRow = null;
+
+    final scaffold = CollectionScaffold(
+      scrollController: scrollController,
+      isSelectionMode: isSelectionMode,
+      onExitSelectionMode: exitSelectionMode,
+      backgroundColor: pageBackgroundColor,
+      selectionBar: _buildSelectionBottomBar(
+        context,
+        colorScheme,
+        tracks,
+        ids,
+        bottomPadding,
+      ),
+      appBar: _buildAppBar(
+        context,
+        colorScheme,
+        pageBackgroundColor,
+        commonQualityTrack,
+      ),
+      slivers: [
+        // A Sonus computer shows the notes in the header.
+        if (_description != null && !(context.isSonus && isDesktopPlatform))
+          SliverToBoxAdapter(
+            child: AlbumDescription(
+              title: widget.albumName,
+              description: _description!,
+              underSheetEdge: !context.isSonus && !isDesktopPlatform,
+            ),
+          ),
+        if (_isLoading || (_error == null && tracks.isNotEmpty))
+          // The desktop table fades in once over its skeleton's place;
+          // phone rows stagger in on their own.
+          LoadedSliverFadeIn(
+            key: const ValueKey('album-tracks'),
+            loading: _isLoading,
+            enabled: isDesktopPlatform,
+            sliver: _isLoading
+                // The skeleton rows carry the list's own inset.
+                ? const SliverToBoxAdapter(
+                    child: AlbumTrackListSkeleton(itemCount: 10),
+                  )
+                : _buildTrackList(
+                    context,
+                    colorScheme,
+                    tracks,
+                    commonQualityTrack,
+                  ),
+          ),
+        if (_error != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: ErrorCard(
+                error: _error!,
+                colorScheme: colorScheme,
+                onRetry: _fetchTracks,
+              ),
+            ),
+          ),
+        if (!_isLoading && _error == null && tracks.isNotEmpty) ...[
+          _buildAlbumFooter(context, colorScheme, tracks),
+          if (!isSelectionMode)
+            CollectionSuggestionsSliver(
+              collectionKey: 'album:${widget.extensionId}:${widget.albumId}',
+              tracks: tracks,
+              albumLayout: true,
+            ),
+          if (!isSelectionMode)
+            CatalogAlbumRelatedShelves(
+              albumId: widget.albumId,
+              albumName: widget.albumName,
+              providerId: _directMetadataProviderId(),
+              artistId: _artistId,
+              artistName:
+                  widget.artistName ??
+                  tracks.first.albumArtist ??
+                  tracks.first.artistName,
+              extensionId: widget.extensionId,
+            ),
+        ],
+      ],
+    );
+    return DesktopListScope(
+      onSelectAll: ids.isEmpty ? null : () => selectAll(ids),
+      onClearSelection: isSelectionMode ? exitSelectionMode : null,
+      onActivate: () {
+        final anchor = selectionAnchorId;
+        if (anchor == null) return;
+        final index = ids.indexOf(anchor);
+        if (index >= 0) _activateDesktopRow?.call(index);
+      },
+      child: scaffold,
+    );
+  }
+
+  Widget _buildAppBar(
+    BuildContext context,
+    ColorScheme colorScheme,
+    Color pageBackgroundColor,
+    Track? commonQualityTrack,
+  ) {
+    final tracks = _tracks ?? [];
+    final artistName =
+        widget.artistName ??
+        (tracks.isNotEmpty
+            ? (tracks.first.albumArtist ?? tracks.first.artistName)
+            : null);
+    final releaseDate = tracks.isNotEmpty ? tracks.first.releaseDate : null;
+
+    final motionUrl = _headerVideoUrl ?? widget.headerVideoUrl;
+    final hasMotion =
+        motionUrl != null &&
+        motionUrl.trim().isNotEmpty &&
+        Uri.tryParse(motionUrl)?.hasAuthority == true;
+    final coverThumbUrl = widget.coverUrl ?? _headerImageUrl;
+    final showSquareCover = context.isSonus || !hasMotion;
+    final expandedHeight = calculateExpandedHeight(context);
+    final cacheWidth = detailHeaderCoverCacheWidth(context);
+    final bgCacheWidth = !context.isSonus && showSquareCover
+        ? metadataBackdropCacheExtent(context)
+        : cacheWidth;
+    final headerBgUrl =
+        _headerImageUrl ?? widget.headerImageUrl ?? widget.coverUrl;
+    Widget headerBgImage() => headerBgUrl != null
+        ? CachedNetworkImage(
+            imageUrl: highResCoverUrl(headerBgUrl) ?? headerBgUrl,
+            fit: BoxFit.cover,
+            memCacheWidth: bgCacheWidth,
+            cacheManager: CoverCacheManager.instance,
+            placeholder: (_, _) => Container(color: colorScheme.surface),
+            errorWidget: (_, _, _) => Container(color: colorScheme.surface),
+          )
+        : Container(
+            color: colorScheme.surfaceContainerHighest,
+            child: Icon(
+              Icons.album,
+              size: 80,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          );
+
+    final Widget background = hasMotion
+        ? MotionHeaderBanner(videoUrl: motionUrl, fallback: headerBgImage())
+        : headerBgImage();
+
+    // A Sonus album centers its cover; an animated cover or a service's own
+    // banner fills the top.
+    final immersive =
+        context.isSonus && (hasMotion || headerBgUrl != coverThumbUrl);
+    _centeredCover = context.isSonus && !immersive && !isDesktopPlatform;
+
+    return AlbumDetailHeader(
+      title: widget.albumName,
+      immersive: immersive,
+      squareArtwork: !hasMotion && headerBgUrl == coverThumbUrl,
+      expandedHeight: expandedHeight,
+      showTitleInAppBar: false,
+      showTitleListenable: showTitleNotifier,
+      backgroundColor: pageBackgroundColor,
+      background: background,
+      paletteSource: coverThumbUrl,
+      blurAndScrimBackground: showSquareCover,
+      coverBuilder: showSquareCover
+          ? (context, coverSize) => context.isSonus && hasMotion
+                ? background
+                : coverThumbUrl != null
+                ? DownloadableCover(
+                    coverUrl: highResCoverUrl(coverThumbUrl) ?? coverThumbUrl,
+                    baseName: [
+                      if (artistName != null && artistName.isNotEmpty)
+                        artistName,
+                      widget.albumName,
+                    ].join(' - '),
+                    child: CachedNetworkImage(
+                      imageUrl: highResCoverUrl(coverThumbUrl) ?? coverThumbUrl,
+                      fit: BoxFit.cover,
+                      width: coverSize,
+                      height: coverSize,
+                      memCacheWidth: cacheWidth,
+                      cacheManager: CoverCacheManager.instance,
+                      placeholder: (_, _) =>
+                          Container(color: colorScheme.surfaceContainerHighest),
+                      errorWidget: (_, _, _) => Container(
+                        color: colorScheme.surfaceContainerHighest,
+                        child: Icon(
+                          Icons.album,
+                          size: 48,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  )
+                : Container(
+                    color: colorScheme.surfaceContainerHighest,
+                    child: Icon(
+                      Icons.album,
+                      size: 48,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  )
+          : null,
+      subtitle: (artistName != null && artistName.isNotEmpty)
+          // Built inside the header, so desktop reads its artwork scheme.
+          ? Builder(
+              builder: (header) => ClickableArtistName(
+                artistName: artistName,
+                artistId: _artistId,
+                coverUrl: widget.coverUrl,
+                extensionId: widget.extensionId,
+                style: isDesktopPlatform
+                    ? desktopDetailSubtitleStyle(header)
+                    : TextStyle(
+                        color: HeaderPalette.of(header).primary,
+                        fontSize: context.tokens.headerSubtitleSize,
+                        fontWeight: context.isSonus
+                            ? FontWeight.w400
+                            : FontWeight.w600,
+                      ),
+                textAlign: TextAlign.center,
+              ),
+            )
+          : null,
+      meta: _buildHeaderMeta(context, releaseDate, commonQualityTrack),
+      desktopDescription: _description != null && context.isSonus
+          ? AlbumDescription(
+              title: widget.albumName,
+              description: _description!,
+              inHeader: true,
+            )
+          : null,
+      actions: isSelectionMode
+          ? null
+          : CollectionHeaderActions(
+              tracks: tracks,
+              onLoveAll: () => loveAllTracks(this.context, ref, tracks),
+              downloadIcon: Icons.download,
+              onDownloadAll: () => _downloadAll(context),
+              addToPlaylistIcon: Icons.add,
+              onAddToPlaylist: () => showAddTracksToPlaylistSheet(
+                context,
+                ref,
+                tracks,
+                playlistNamePrefill: _playlistName(tracks, artistName),
+              ),
+            ),
+      appBarTitle: isSelectionMode
+          ? context.l10n.selectionSelected(selectedIds.length)
+          : null,
+      leading: isSelectionMode
+          ? HeaderCircleButton(
+              icon: Icons.close,
+              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+              onPressed: exitSelectionMode,
+            )
+          : null,
+      appBarActions: isSelectionMode
+          ? const []
+          : [
+              if (isDesktopPlatform)
+                HeaderToolbarActions(
+                  actions: (toolbar, ref) => [
+                    ?linkDownloadOnDesktopAction(
+                      toolbar,
+                      ref,
+                      tracks,
+                      service: _recommendedDownloadService(),
+                    ),
+                    ContextMenuAction(
+                      icon: Icons.open_in_new_rounded,
+                      label: context.l10n.openInOtherServices,
+                      onSelected: () =>
+                          _showShareSheet(context, tracks, artistName),
+                    ),
+                  ],
+                )
+              else
+                // Share stays a button; the album's other actions share More.
+                Consumer(
+                  builder: (toolbar, ref, _) {
+                    final onDesktop = linkDownloadOnDesktopAction(
+                      toolbar,
+                      ref,
+                      tracks,
+                      service: _recommendedDownloadService(),
+                    );
+                    return HeaderShareMore(
+                      onShare: () => _shareAlbum(tracks, artistName),
+                      onMore: (button) => _showAlbumMenu(
+                        button,
+                        tracks,
+                        artistName,
+                        onDesktop: onDesktop,
+                      ),
+                    );
+                  },
+                ),
+            ],
+    );
+  }
+
+  Widget _buildAlbumFooter(
+    BuildContext context,
+    ColorScheme colorScheme,
+    List<Track> tracks,
+  ) => buildTrackListFooter(
+    context,
+    colorScheme,
+    tracks,
+    albumLayout: context.isSonus,
+  );
+
+  Widget _buildTrackList(
+    BuildContext context,
+    ColorScheme colorScheme,
+    List<Track> tracks,
+    Track? commonQualityTrack,
+  ) {
+    _historySnapshot.update(tracks);
+    final ids = _selection.ids;
+    final historyKeys = _historySnapshot.lookupKeys;
+    final existingHistoryKeys = ref.watch(
+      downloadHistoryVisibleBatchExistsProvider(_historySnapshot.request),
+    );
+    int discNumber(Track track) {
+      final number = track.discNumber ?? 1;
+      return number > 0 ? number : 1;
+    }
+
+    final hasMultipleDiscs = tracks.any(
+      (track) => discNumber(track) > 1 || (track.totalDiscs ?? 1) > 1,
+    );
+    if (isDesktopPlatform) {
+      final inHistory = [
+        for (final key in historyKeys) existingHistoryKeys.contains(key),
+      ];
+      void activate(int index) => TrackListTile.activate(
+        context,
+        ref,
+        tracks[index],
+        isInHistory: inHistory[index],
+        queue: tracks,
+        queueIndex: index,
+        onDownload: ({bool forceQualityPicker = false}) => _downloadTrack(
+          context,
+          tracks[index],
+          forceQualityPicker: forceQualityPicker,
+        ),
+      );
+      _activateDesktopRow = activate;
+      return TrackListTable(
+        tracks: tracks,
+        ids: ids,
+        isInHistory: inHistory,
+        selectedIds: selectedIds,
+        onSelect: applyDesktopClick,
+        onActivate: activate,
+        albumLayout: context.isSonus,
+        albumArtist:
+            widget.artistName ??
+            (tracks.isEmpty
+                ? null
+                : (tracks.first.albumArtist ?? tracks.first.artistName)),
+      );
+    }
+    final hasLosslessTrait = _audioTraits.any(
+      (trait) => trait.toLowerCase().contains('lossless'),
+    );
+    return SliverPadding(
+      // A disc label brings its own space above the first run.
+      padding: EdgeInsets.symmetric(
+        horizontal: wideListInset(context),
+      ).copyWith(top: hasMultipleDiscs ? 0 : collectionRunTopGap(context)),
+      sliver: SliverList(
+        delegate: SliverChildBuilderDelegate((context, index) {
+          final track = tracks[index];
+          final selectionId = ids[index];
+          final isInHistory = existingHistoryKeys.contains(historyKeys[index]);
+          final disc = discNumber(track);
+          final startsDisc =
+              hasMultipleDiscs &&
+              (index == 0 || discNumber(tracks[index - 1]) != disc);
+          final endsDisc =
+              hasMultipleDiscs &&
+              index < tracks.length - 1 &&
+              discNumber(tracks[index + 1]) != disc;
+          // Material joins the rows of a disc into one connected list.
+          final row = TrackCardSegment(
+            key: ValueKey(selectionId),
+            first: index == 0 || startsDisc,
+            last: index == tracks.length - 1 || endsDisc,
+            child: slideSelectRow(
+              selectionId,
+              StaggeredListItem(
+                index: index,
+                child: TrackListTile(
+                  track: track,
+                  isInHistory: isInHistory,
+                  queue: tracks,
+                  queueIndex: index,
+                  albumArtist:
+                      widget.artistName ??
+                      tracks.first.albumArtist ??
+                      tracks.first.artistName,
+                  onDownload: ({bool forceQualityPicker = false}) =>
+                      _downloadTrack(
+                        context,
+                        track,
+                        forceQualityPicker: forceQualityPicker,
+                      ),
+                  clickableArtist: true,
+                  showQualityBadges: context.isSonus
+                      ? !hasLosslessTrait
+                      : commonQualityTrack == null ||
+                            _qualitySignature(track) !=
+                                _qualitySignature(commonQualityTrack),
+                  isSelectionMode: isSelectionMode,
+                  isSelected: selectedIds.contains(selectionId),
+                  onToggleSelection: () => toggleSelection(selectionId),
+                  onEnterSelectionMode: () => holdToSelect(selectionId),
+                  leadingWidth: 32,
+                  leading: SizedBox(
+                    width: 32,
+                    child: Center(
+                      child: Text(
+                        '${track.trackNumber ?? 0}',
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          if (startsDisc) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DiscSeparatorChip(discNumber: disc),
+                row,
+              ],
+            );
+          }
+          return row;
+        }, childCount: tracks.length),
+      ),
+    );
+  }
+
+  String _trackSelectionId(Track track, int index) =>
+      '$index|${track.discNumber ?? 0}|${track.trackNumber ?? 0}|'
+      '${track.id}|${track.name}';
+
+  List<Track> _selectedTracks(List<Track> tracks) => [
+    for (var index = 0; index < tracks.length; index++)
+      if (selectedIds.contains(_trackSelectionId(tracks[index], index)))
+        tracks[index],
+  ];
+
+  Widget _buildSelectionBottomBar(
+    BuildContext barContext,
+    ColorScheme colorScheme,
+    List<Track> tracks,
+    List<String> ids,
+    double bottomPadding,
+  ) {
+    final selectedCount = selectedIds.length;
+    final addToPlaylist = SelectionActionButton(
+      icon: Icons.playlist_add,
+      label: barContext.l10n.collectionAddToPlaylist,
+      colorScheme: colorScheme,
+      onPressed: selectedCount == 0
+          ? null
+          : () {
+              final selected = _selectedTracks(tracks);
+              exitSelectionMode();
+              showAddTracksToPlaylistSheet(context, ref, selected);
+            },
+    );
+    final download = SelectionActionButton(
+      icon: Icons.download_rounded,
+      label: '${barContext.l10n.dialogDownload} ($selectedCount)',
+      onPressed: selectedCount == 0
+          ? null
+          : () => _downloadSelected(context, tracks),
+      colorScheme: colorScheme,
+    );
+    return buildSelectionBar(
+      ids: ids,
+      bottomPadding: bottomPadding,
+      // A Sonus computer lays the capsules in one row, as the Library's.
+      children: barContext.isSonus && isDesktopPlatform
+          ? [
+              SelectionActionGrid(children: [addToPlaylist, download]),
+            ]
+          : [
+              SizedBox(width: double.infinity, child: addToPlaylist),
+              const SizedBox(height: 8),
+              SizedBox(width: double.infinity, child: download),
+            ],
+    );
+  }
+
+  Future<void> _downloadSelected(
+    BuildContext context,
+    List<Track> tracks,
+  ) async {
+    final selectedTracks = _selectedTracks(tracks);
+    if (selectedTracks.isEmpty) return;
+
+    await queueTracksSkippingDownloaded(
+      context,
+      ref,
+      selectedTracks,
+      matchAlbum: true,
+      artistNameForPicker: widget.albumName,
+      recommendedService: _recommendedDownloadService(),
+      forceQualityPicker: true,
+      onQueued: exitSelectionMode,
+    );
+  }
+
+  void _downloadTrack(
+    BuildContext context,
+    Track track, {
+    bool forceQualityPicker = false,
+  }) {
+    downloadSingleTrack(
+      context,
+      ref,
+      track,
+      recommendedService: _recommendedDownloadService(),
+      forceQualityPicker: forceQualityPicker,
+    );
+  }
+
+  Future<void> _downloadAll(BuildContext context) async {
+    final tracks = _tracks;
+    if (tracks == null || tracks.isEmpty) return;
+    await queueTracksSkippingDownloaded(
+      context,
+      ref,
+      tracks,
+      matchAlbum: true,
+      artistNameForPicker: widget.albumName,
+      recommendedService: _recommendedDownloadService(),
+    );
+  }
+
+  String _albumArtists(List<Track> tracks, String? artistName) =>
+      artistName ??
+      tracks.firstOrNull?.albumArtist ??
+      tracks.firstOrNull?.artistName ??
+      '';
+
+  /// The name a playlist made from this whole album starts with.
+  String? _playlistName(List<Track> tracks, String? artistName) =>
+      albumPlaylistName(
+        album: widget.albumName,
+        artist: _albumArtists(tracks, artistName),
+      );
+
+  void _shareAlbum(List<Track> tracks, String? artistName) => showSongShare(
+    context,
+    title: widget.albumName,
+    artist: _albumArtists(tracks, artistName),
+    album: true,
+  );
+
+  /// The More menu of a phone header: shortcuts for the album's main
+  /// actions, then the rest. Queue rows show once a song has a file.
+  Future<void> _showAlbumMenu(
+    BuildContext button,
+    List<Track> tracks,
+    String? artistName, {
+    ContextMenuAction? onDesktop,
+  }) async {
+    final media = ref.read(playerUiEnabledProvider) && tracks.isNotEmpty
+        ? await resolveCollectionTrackFiles(
+            ref.read(playbackProvider.notifier),
+            tracks,
+          ).catchError((Object _) => <PlayableMedia>[])
+        : const <PlayableMedia>[];
+    if (!mounted || !button.mounted) return;
+    final l10n = context.l10n;
+    final collections = ref.read(libraryCollectionsProvider);
+    final allLoved = tracks.isNotEmpty && tracks.every(collections.isLoved);
+    final enabled = tracks.isNotEmpty;
+    void enqueue({required bool playNext}) => unawaited(
+      ref
+          .read(musicPlayerControllerProvider)
+          .enqueueMedia(media, playNext: playNext),
+    );
+    await showHeaderMenu(
+      button,
+      quickActions: [
+        ContextMenuAction(
+          icon: Icons.download,
+          label: l10n.dialogDownload,
+          onSelected: enabled ? () => _downloadAll(context) : null,
+        ),
+        ContextMenuAction(
+          icon: allLoved ? Icons.favorite : Icons.favorite_border,
+          label: allLoved ? l10n.sonusFavorited : l10n.sonusFavorite,
+          checked: allLoved,
+          onSelected: enabled
+              ? () => loveAllTracks(context, ref, tracks)
+              : null,
+        ),
+        ContextMenuAction(
+          icon: Icons.ios_share,
+          label: l10n.trackMetadataShare,
+          onSelected: () => _shareAlbum(tracks, artistName),
+        ),
+      ],
+      groups: [
+        [
+          ContextMenuAction(
+            icon: Icons.playlist_add,
+            label: l10n.collectionAddToPlaylist,
+            onSelected: enabled
+                ? () => showAddTracksToPlaylistSheet(
+                    context,
+                    ref,
+                    tracks,
+                    playlistNamePrefill: _playlistName(tracks, artistName),
+                  )
+                : null,
+          ),
+        ],
+        if (media.isNotEmpty)
+          [
+            ContextMenuAction(
+              icon: Icons.playlist_play,
+              label: l10n.trackPlayNext,
+              onSelected: () => enqueue(playNext: true),
+            ),
+            ContextMenuAction(
+              icon: Icons.queue_music,
+              label: l10n.trackAddToQueue,
+              onSelected: () => enqueue(playNext: false),
+            ),
+          ],
+        [
+          ?onDesktop,
+          ContextMenuAction(
+            icon: Icons.open_in_new_rounded,
+            label: l10n.openInOtherServices,
+            onSelected: () => _showShareSheet(context, tracks, artistName),
+          ),
+        ],
+      ],
+    );
+  }
+
+  void _showShareSheet(
+    BuildContext context,
+    List<Track> tracks,
+    String? artistName,
+  ) {
+    final sourceExtensionId = _directMetadataProviderId() ?? '';
+    final resolvedArtists =
+        artistName ??
+        tracks.firstOrNull?.albumArtist ??
+        tracks.firstOrNull?.artistName ??
+        '';
+
+    CrossExtensionShareSheet.show(
+      context,
+      name: widget.albumName,
+      artists: resolvedArtists,
+      type: 'album',
+      sourceExtensionId: sourceExtensionId,
+    );
+  }
+}
